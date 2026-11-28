@@ -14,6 +14,10 @@ class GmgnError(RuntimeError):
     pass
 
 
+class GmgnRateLimit(GmgnError):
+    pass
+
+
 class GmgnClient:
     def __init__(self, api_key: str, host: str, private_key_pem: str = "", timeout: float = 15) -> None:
         self.api_key = api_key
@@ -114,8 +118,11 @@ class GmgnClient:
         except json.JSONDecodeError as exc:
             raise GmgnError(f"{method} {path} не JSON, HTTP {response.status_code}") from exc
         code = payload.get("code")
+        message = str(payload.get("message") or payload.get("error") or text[:300])
+        limited = response.status_code == 429 or "rate limit" in message.lower() or "banned" in message.lower()
+        if limited:
+            raise GmgnRateLimit(f"{method} {path}: {message}")
         if code not in (0, "0"):
-            message = payload.get("message") or payload.get("error") or text[:300]
             raise GmgnError(f"{method} {path}: {message}")
         return payload.get("data")
 

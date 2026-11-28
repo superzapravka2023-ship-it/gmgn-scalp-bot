@@ -11,7 +11,7 @@ from bot.config import SOL_MINT, Settings
 from bot.exits import PositionView, paper_pnl, plan_exits
 from bot.filters import evaluate, num, parse_candidate
 from bot.gmgn import SOL_MINT as GMGN_SOL
-from bot.gmgn import GmgnClient
+from bot.gmgn import GmgnClient, GmgnRateLimit
 from bot.rugcheck import RugcheckClient
 from bot.store import Store
 
@@ -44,6 +44,8 @@ class Engine:
         self._lock = asyncio.Lock()
         self._sec_at: dict[int, float] = {}
         self._fail_until: dict[str, float] = {}
+        self._pause_until = 0.0
+        self._pause_said = False
         self._live_config_warned = False
 
     def live_ready(self) -> str:
@@ -89,13 +91,28 @@ class Engine:
 
     async def _scan_loop(self) -> None:
         while not self._stop.is_set():
+            wait = self.settings.scan_interval_sec
+            now = time.time()
+            if self._pause_until > now:
+                wait = min(30.0, self._pause_until - now)
+            else:
+                if self._pause_until:
+                    self._pause_until = 0.0
+                    self._pause_said = False
+                try:
+                    await self.scan_once()
+                except GmgnRateLimit as exc:
+                    self._pause_until = time.time() + 360
+                    self.last_error = str(exc)[:300]
+                    log.warning("rate limit, pause 6 min: %s", exc)
+                    if not self._pause_said:
+                        self._pause_said = True
+                        await self.say("GMGN ограничил запросы. Пауза 6 минут, потом продолжу сам.")
+                except Exception as exc:
+                    self.last_error = str(exc)[:300]
+                    log.exception("scan failed")
             try:
-                await self.scan_once()
-            except Exception as exc:
-                self.last_error = str(exc)[:300]
-                log.exception("scan failed")
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self.settings.scan_interval_sec)
+                await asyncio.wait_for(self._stop.wait(), timeout=max(1.0, wait))
             except asyncio.TimeoutError:
                 pass
 
@@ -116,11 +133,11 @@ class Engine:
                     self._live_config_warned = True
                     await self.say(f"Live не запущен: {problem}. Сканер стоит.")
                 return
-        rows = await self.gmgn.trenches_completed(limit=40, min_liquidity=self.settings.min_liquidity_usd)
+        rows = await self.gmgn.trenches_completed(limit=15, min_liquidity=self.settings.min_liquidity_usd)
         now = time.time()
         deep = 0
         for row in rows:
-            if deep >= 4:
+            if deep >= 1:
                 break
             candidate = parse_candidate(row, now)
             if candidate is None:
@@ -138,6 +155,8 @@ class Engine:
             deep += 1
             try:
                 security, info, rug = await self._research(candidate.address)
+            except GmgnRateLimit:
+                raise
             except Exception as exc:
                 self._fail_until[candidate.address] = now + 30
                 self._rejects[f"проверка не удалась: {exc}"] += 1
@@ -153,11 +172,11 @@ class Engine:
             await self._enter(candidate.address, candidate.symbol, info, verdict)
 
     async def _research(self, mint: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        security, info, rug = await asyncio.gather(
-            self.gmgn.token_security(mint),
-            self.gmgn.token_info(mint),
-            self.rug.report(mint),
-        )
+        security = await self.gmgn.token_security(mint)
+        await asyncio.sleep(0.8)
+        info = await self.gmgn.token_info(mint)
+        await asyncio.sleep(0.8)
+        rug = await self.rug.report(mint)
         return security, info, rug
 
     async def _enter(self, mint: str, symbol: str, info: dict[str, Any], verdict: Any) -> None:
