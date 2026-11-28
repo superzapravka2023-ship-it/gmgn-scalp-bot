@@ -7,7 +7,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
+# rebuild 2
 COPY bot ./bot
 
 RUN useradd --create-home --uid 10001 bot && mkdir -p /data && chown -R bot:bot /app /data
